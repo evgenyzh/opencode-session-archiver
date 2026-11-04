@@ -13,6 +13,7 @@ export type ArchiveClient = {
 export type PreparedArchive = {
   sourceID: string
   source: SessionInfo
+  summaryID: string
   keepMessageIDs: string[]
   deleteMessageIDs: string[]
   agentChildIDs: string[]
@@ -207,8 +208,17 @@ export async function prepareArchive(client: ArchiveClient, sourceID: string, si
   }
   if (summary === undefined) throw new Error("Compaction did not create a completed summary")
 
-  const keep = new Set([summary.id])
-  const deleteMessageIDs = messages.map((entry) => entry.id).filter((id) => !keep.has(id))
+  const summaryIndex = messages.findIndex((entry) => entry.id === summary.id)
+  if (summaryIndex < 0) throw new Error("Compaction summary is missing from the message list")
+  const keepID = summary.metadata?.keepID
+  let keepStart = summaryIndex
+  if (typeof keepID === "string") {
+    const index = messages.findIndex((entry) => entry.id === keepID)
+    if (index >= 0 && index <= summaryIndex) keepStart = index
+  }
+  const kept = messages.slice(keepStart)
+  const keepMessageIDs = kept.map((entry) => entry.id)
+  const deleteMessageIDs = messages.slice(0, keepStart).map((entry) => entry.id)
 
   const children = await allChildren(client, sourceID)
   const agentChildIDs = children.filter((child) => isAgentChild(child, sourceID, messages)).map((child) => child.id)
@@ -220,7 +230,8 @@ export async function prepareArchive(client: ArchiveClient, sourceID: string, si
   return {
     sourceID,
     source,
-    keepMessageIDs: [...keep],
+    summaryID: summary.id,
+    keepMessageIDs,
     deleteMessageIDs,
     agentChildIDs,
     orphanChildIDs,
@@ -239,11 +250,23 @@ export async function removeArchiveChildren(client: ArchiveClient, prepared: Pre
   })
 }
 
-export async function verifyArchive(client: ArchiveClient, prepared: PreparedArchive): Promise<void> {
-  const kept = new Set(prepared.keepMessageIDs)
+export async function verifyArchive(
+  client: ArchiveClient,
+  prepared: PreparedArchive,
+  keepStartID: string = prepared.keepMessageIDs[0] ?? prepared.summaryID,
+  options: { skipChildren?: boolean } = {},
+): Promise<void> {
   const after = await allMessages(client, prepared.sourceID)
-  const survivors = after.filter((entry) => !kept.has(entry.id)).map((entry) => entry.id)
-  if (survivors.length > 0) throw new Error(`OpenCode did not delete: ${survivors.join(", ")}`)
+  const start = after.findIndex((entry) => entry.id === keepStartID)
+  if (start < 0) throw new Error(`OpenCode no longer returns the kept message ${keepStartID}`)
+  if (start > 0) {
+    const survivors = after.slice(0, start).map((entry) => entry.id)
+    throw new Error(`OpenCode did not delete: ${survivors.join(", ")}`)
+  }
+  if (!after.some((entry) => entry.id === prepared.summaryID)) {
+    throw new Error(`OpenCode no longer returns the compaction summary ${prepared.summaryID}`)
+  }
+  if (options.skipChildren === true) return
 
   const remaining = new Set((await allChildren(client, prepared.sourceID)).map((child) => child.id))
   const children = [...prepared.agentChildIDs, ...prepared.orphanChildIDs].filter((id) => remaining.has(id))

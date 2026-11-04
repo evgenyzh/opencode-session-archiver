@@ -52,7 +52,24 @@ const taskAssistant: SessionMessageAssistant = {
   finish: "tool-calls",
 }
 
-function compaction(): SessionMessageCompactionCompleted {
+const keepUser: SessionMessageUser = {
+  id: "msg_keep",
+  time: { created: 1 },
+  type: "user",
+  text: "Keep this",
+}
+
+const tailAssistant: SessionMessageAssistant = {
+  id: "msg_tail",
+  time: { created: 1 },
+  type: "assistant",
+  agent: "build",
+  model: { id: "gpt-test", providerID: "openai" },
+  content: [],
+  finish: "stop",
+}
+
+function compaction(keepID?: string): SessionMessageCompactionCompleted {
   return {
     id: "msg_compact",
     time: { created: 3 },
@@ -60,7 +77,7 @@ function compaction(): SessionMessageCompactionCompleted {
     status: "completed",
     reason: "manual",
     summary: "Concise summary",
-    recent: "Recent conversation",
+    metadata: keepID === undefined ? undefined : { keepID },
   }
 }
 
@@ -70,6 +87,7 @@ function childSession(id: string, agent: string, title: string): SessionInfo {
 
 type FakeOptions = {
   precompacted?: boolean
+  keepID?: string
   active?: boolean
   children?: SessionInfo[]
   pageSize?: number
@@ -83,16 +101,30 @@ function client(options: FakeOptions = {}): {
 } {
   const children = options.children ?? []
   const removed = new Set<string>()
-  let summary = options.precompacted ? compaction() : undefined
+  let summary = options.precompacted ? compaction(options.keepID) : undefined
   let pruned = false
   let compactCalls = 0
   let ended: OpenCodeEvent | undefined
 
-  const messages = (): SessionMessageInfo[] => {
-    if (pruned && summary) return [summary]
-    const entries: SessionMessageInfo[] = [user, taskAssistant]
+  const currentMessages = (): SessionMessageInfo[] => {
+    const entries: SessionMessageInfo[] = [user]
+    if (options.keepID !== undefined) entries.push(keepUser, tailAssistant)
+    entries.push(taskAssistant)
     if (summary) entries.push(summary)
     return entries
+  }
+
+  const messages = (): SessionMessageInfo[] => {
+    if (pruned && summary) {
+      const keepID = summary.metadata?.keepID
+      if (typeof keepID === "string") {
+        const entries = currentMessages()
+        const index = entries.findIndex((entry) => entry.id === keepID)
+        if (index >= 0) return entries.slice(index)
+      }
+      return [summary]
+    }
+    return currentMessages()
   }
 
   const chunks = (entries: SessionMessageInfo[]): SessionMessageInfo[][] => {
@@ -116,7 +148,7 @@ function client(options: FakeOptions = {}): {
       active: async () => (options.active ? { [source.id]: { type: "running" } } : {}),
       compact: async () => {
         compactCalls += 1
-        summary = compaction()
+        summary = compaction(options.keepID)
         ended = { type: "session.compaction.ended", data: { sessionID: source.id } } as OpenCodeEvent
         return { id: "inbox_compact", sessionID: source.id } as SessionInboxCompaction
       },
@@ -135,7 +167,7 @@ function client(options: FakeOptions = {}): {
       },
     },
     event: {
-      subscribe: (requestOptions) => (async function* () {
+      subscribe: ((requestOptions) => (async function* () {
         requestOptions?.onActivity?.()
         for (let spins = 0; spins < 5_000; spins += 1) {
           if (requestOptions?.signal?.aborted) throw new Error("aborted")
@@ -147,7 +179,7 @@ function client(options: FakeOptions = {}): {
           }
           await new Promise((resolve) => setTimeout(resolve, 1))
         }
-      })(),
+      })()) as ArchiveClient["event"]["subscribe"],
     },
   }
   return {
@@ -163,11 +195,21 @@ describe("archive workflow", () => {
   it("keeps only the compaction and deletes other messages and agent children", async () => {
     const { api } = client({ children: [childSession("ses_child", "explore", "probe (@explore subagent)")] })
     const prepared = await prepareArchive(api, source.id)
+    expect(prepared.summaryID).toBe("msg_compact")
     expect(prepared.keepMessageIDs).toEqual(["msg_compact"])
     expect(prepared.deleteMessageIDs).toEqual([user.id, taskAssistant.id])
     expect(prepared.agentChildIDs).toEqual(["ses_child"])
     expect(prepared.orphanChildIDs).toEqual([])
     expect(prepared.summaryChars).toBe("Concise summary".length)
+  })
+
+  it("keeps the keepID tail and everything after the compaction", async () => {
+    const { api, compactCalls } = client({ precompacted: true, keepID: keepUser.id })
+    const prepared = await prepareArchive(api, source.id)
+    expect(compactCalls()).toBe(0)
+    expect(prepared.summaryID).toBe("msg_compact")
+    expect(prepared.keepMessageIDs).toEqual([keepUser.id, tailAssistant.id, taskAssistant.id, "msg_compact"])
+    expect(prepared.deleteMessageIDs).toEqual([user.id])
   })
 
   it("reuses an existing up-to-date compaction without re-compacting", async () => {
@@ -228,6 +270,19 @@ describe("archive workflow", () => {
     await removeArchiveChildren(api, prepared)
     prune()
     await expect(verifyArchive(api, prepared)).resolves.toBeUndefined()
+  })
+
+  it("verifies the keepID boundary and preserves the tail", async () => {
+    const { api, prune } = client({ precompacted: true, keepID: keepUser.id })
+    const prepared = await prepareArchive(api, source.id)
+    prune()
+    await expect(verifyArchive(api, prepared, keepUser.id)).resolves.toBeUndefined()
+  })
+
+  it("reports messages before the keepID boundary as survivors", async () => {
+    const { api } = client({ precompacted: true, keepID: keepUser.id })
+    const prepared = await prepareArchive(api, source.id)
+    await expect(verifyArchive(api, prepared, keepUser.id)).rejects.toThrow("OpenCode did not delete")
   })
 
   it("reports a surviving child session", async () => {

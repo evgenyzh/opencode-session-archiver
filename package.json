@@ -1,7 +1,7 @@
 {
   "name": "@evgenyzh/opencode-session-archiver",
-  "version": "0.3.2",
-  "description": "Reduce an OpenCode session to its native compaction summary.",
+  "version": "0.4.0",
+  "description": "Prune OpenCode session history to its native compaction summary and recent context.",
   "license": "MIT",
   "author": "Evgeny Zhuravlev",
   "type": "module",
@@ -22,7 +22,10 @@
   ],
   "engines": {
     "node": ">=22",
-    "opencode": ">=2"
+    "opencode": ">=2.2"
+  },
+  "bin": {
+    "opencode-session-archiver": "dist/cli.js"
   },
   "exports": {
     "./tui": {
@@ -36,7 +39,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsup src/tui.ts --format esm --dts --out-dir dist --clean --external @opencode/plugin --external @opencode/client --external @opentui/core --external @opentui/solid --external solid-js --external bun:sqlite",
+    "build": "tsup src/tui.ts src/cli.ts --format esm --dts --out-dir dist --clean --external @opencode/plugin --external @opencode/client --external @opentui/core --external @opentui/solid --external solid-js --external effect --external bun:sqlite && node scripts/finish-build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "spike": "node test/isolated-spike.mjs",
@@ -44,12 +47,14 @@
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.0.22"
+    "@opencode/client": "^2.2.5",
+    "@opencode/plugin": "^2.2.5",
+    "effect": "4.0.6"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.5.14",
-    "@opentui/solid": ">=0.5.14",
-    "solid-js": ">=1.9.0"
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.12"
   },
   "peerDependenciesMeta": {
     "@opentui/core": {
@@ -63,13 +68,11 @@
     }
   },
   "devDependencies": {
-    "@opencode/client": "2.0.22",
-    "@opencode/plugin": "2.0.22",
-    "@opencode/theme": "2.0.22",
-    "@opentui/core": "0.5.14",
-    "@opentui/solid": "0.5.14",
+    "@opencode/theme": "2.2.5",
+    "@opentui/core": "0.8.2",
+    "@opentui/solid": "0.8.2",
     "@types/node": "24.12.2",
-    "solid-js": "1.9.12",
+    "solid-js": "1.9.18",
     "tsup": "8.5.1",
     "typescript": "5.8.2",
     "vitest": "4.1.11"
