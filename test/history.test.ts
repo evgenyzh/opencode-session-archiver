@@ -334,6 +334,89 @@ describe("history purge", () => {
     })
   })
 
+  it("plans reuse after only failed compactions, but refreshes for new conversation or a running compaction", () => {
+    const db = sqlite()
+    seedMessages(db, "ses_1", [[0, "msg_old", "old"], [1, "msg_keep", "keep"]])
+    seedMessage(db, "ses_1", 2, "msg_ok", "compaction", snapshot("msg_keep"))
+    seedMessage(db, "ses_1", 3, "msg_fail", "compaction", '{"status":"failed"}')
+    seedMessage(db, "ses_1", 4, "msg_idle", "idle", "{}")
+    expect(inspectHistory(db, "ses_1")).toMatchObject({ current: true, needsCompaction: false, deletableMessages: 1 })
+    expect(prepareHistoryPurge(db, "ses_1", "msg_fail")).toBeUndefined()
+    seedMessage(db, "ses_1", 5, "msg_new", "user", "{}")
+    expect(inspectHistory(db, "ses_1").needsCompaction).toBe(true)
+    db.run("UPDATE session_message SET type='compaction', data=? WHERE id=?", '{"status":"running"}', "msg_new")
+    expect(inspectHistory(db, "ses_1").needsCompaction).toBe(true)
+    db.close()
+  })
+
+  it("partial cleanup leaves newer messages, retained parts, legacy rows and events untouched", () => {
+    const db = sqlite()
+    seedMessages(db, "ses_1", [[0, "msg_old", "old"], [1, "msg_keep", "tail"]])
+    seedMessage(db, "ses_1", 2, "msg_ok", "compaction", snapshot("msg_keep"))
+    seedMessage(db, "ses_1", 3, "msg_new", "assistant", "new")
+    seedMessage(db, "ses_1", 4, "msg_fail", "compaction", '{"status":"failed"}')
+    for (const id of ["msg_old", "msg_keep", "msg_new"]) seedSessionPart(db, "ses_1", id, 0, id)
+    seedLegacy(db, "ses_1", "legacy_1")
+    seedEvents(db, "ses_1", [[0, "msg_old"], [1, "msg_keep"], [4, "msg_fail"]])
+    const plan = prepareHistoryPurge(db, "ses_1", "msg_ok", true)!
+    expect(plan).toMatchObject({ messages: 1, parts: 1, events: 0, legacyMessages: 0, legacyParts: 0 })
+    purgeHistory(db, plan)
+    expect(seqs(db, "ses_1")).toEqual([1, 2, 3, 4])
+    expect(db.query("SELECT message_id FROM session_part ORDER BY message_id").all()).toEqual([{ message_id: "msg_keep" }, { message_id: "msg_new" }])
+    expect(db.query("SELECT id FROM message").all()).toHaveLength(1)
+    expect(db.query("SELECT id FROM part").all()).toHaveLength(1)
+    expect(eventSeqs(db, "ses_1")).toEqual([0, 1, 4])
+    db.close()
+  })
+
+  it.each([
+    [snapshot("msg_missing"), "keepID"],
+    [JSON.stringify({ status: "completed", summary: "  " }), "no text summary"],
+    [JSON.stringify({ status: "completed", summary: "", native: { messages: [] } }), "Provider-native"],
+    [JSON.stringify({ status: "completed", summary: "", providerContext: [] }), "Provider-native"],
+  ])("refuses an unverified checkpoint (%s)", (data, reason) => {
+    const db = sqlite()
+    seedMessage(db, "ses_1", 0, "msg_old", "user", "{}")
+    seedMessage(db, "ses_1", 1, "msg_bad", "compaction", data!)
+    expect(inspectHistory(db, "ses_1").boundaryProblem).toContain(reason)
+    expect(() => prepareHistoryPurge(db, "ses_1", "msg_bad", true)).toThrow(reason)
+    db.close()
+  })
+
+  it("prunes fresh V2 databases without legacy tables or an event log", () => {
+    const db = sqlite()
+    db.exec("DROP TABLE part; DROP TABLE message; DROP TABLE event;")
+    seedMessage(db, "ses_1", 0, "msg_old", "user", "{}")
+    seedMessage(db, "ses_1", 1, "msg_ok", "compaction", plainSnapshot())
+    const plan = prepareHistoryPurge(db, "ses_1", "msg_ok")!
+    expect(plan).toMatchObject({ messages: 1, legacyParts: 0, legacyMessages: 0, events: 0 })
+    purgeHistory(db, plan)
+    expect(seqs(db, "ses_1")).toEqual([1])
+    db.close()
+  })
+
+  it("revalidates the checkpoint inside the write transaction", () => {
+    const db = sqlite()
+    seedMessages(db, "ses_1", [[0, "msg_old", "old"], [1, "msg_keep", "tail"]])
+    seedMessage(db, "ses_1", 2, "msg_ok", "compaction", snapshot("msg_keep"))
+    const plan = prepareHistoryPurge(db, "ses_1", "msg_ok", true)!
+    db.run("UPDATE session_message SET data=? WHERE id='msg_ok'", snapshot("msg_old"))
+    expect(() => purgeHistory(db, plan)).toThrow("boundary changed")
+    expect(seqs(db, "ses_1")).toEqual([0, 1, 2])
+    db.close()
+  })
+
+  it("refuses a full archive if conversation arrived during confirmation", () => {
+    const db = sqlite()
+    seedMessage(db, "ses_1", 0, "msg_old", "user", "{}")
+    seedMessage(db, "ses_1", 1, "msg_ok", "compaction", plainSnapshot())
+    const plan = prepareHistoryPurge(db, "ses_1", "msg_ok")!
+    seedMessage(db, "ses_1", 2, "msg_new", "user", "{}")
+    expect(() => purgeHistory(db, plan, { requireCurrent: true })).toThrow("New conversation")
+    expect(seqs(db, "ses_1")).toEqual([0, 1, 2])
+    db.close()
+  })
+
   it("marks a session without a compaction as needing one", () => {
     const database = sqlite()
     seedMessages(database, "ses_1", [[0, "msg_old", "old"]])

@@ -4,6 +4,7 @@ import type {
   SessionInboxCompaction,
   SessionMessageAssistant,
   SessionMessageCompactionCompleted,
+  SessionMessageCompactionFailed,
   SessionMessageInfo,
   SessionMessageUser,
 } from "@opencode/client"
@@ -85,6 +86,12 @@ function childSession(id: string, agent: string, title: string): SessionInfo {
   return sessionInfo({ id, parentID: source.id, agent, title })
 }
 
+const failedAttempt: SessionMessageCompactionFailed = {
+  type: "compaction", id: "msg_failed", time: { created: 4 }, status: "failed", reason: "manual",
+  error: { type: "compaction.failed", message: "Compaction produced no summary" },
+}
+const newerUser: SessionMessageUser = { ...user, id: "msg_new_user" }
+
 type FakeOptions = {
   precompacted?: boolean
   keepID?: string
@@ -92,6 +99,8 @@ type FakeOptions = {
   children?: SessionInfo[]
   pageSize?: number
   removeChildren?: boolean
+  following?: SessionMessageInfo[]
+  refreshFailure?: SessionMessageCompactionFailed["error"]
 }
 
 function client(options: FakeOptions = {}): {
@@ -106,25 +115,19 @@ function client(options: FakeOptions = {}): {
   let compactCalls = 0
   let ended: OpenCodeEvent | undefined
 
-  const currentMessages = (): SessionMessageInfo[] => {
-    const entries: SessionMessageInfo[] = [user]
-    if (options.keepID !== undefined) entries.push(keepUser, tailAssistant)
-    entries.push(taskAssistant)
-    if (summary) entries.push(summary)
-    return entries
-  }
+  const entries: SessionMessageInfo[] = [user]
+  if (options.keepID !== undefined) entries.push(keepUser, tailAssistant)
+  entries.push(taskAssistant)
+  if (summary) entries.push(summary)
+  entries.push(...(options.following ?? []))
 
   const messages = (): SessionMessageInfo[] => {
     if (pruned && summary) {
       const keepID = summary.metadata?.keepID
-      if (typeof keepID === "string") {
-        const entries = currentMessages()
-        const index = entries.findIndex((entry) => entry.id === keepID)
-        if (index >= 0) return entries.slice(index)
-      }
-      return [summary]
+      const index = entries.findIndex((entry) => entry.id === (keepID ?? summary?.id))
+      return entries.slice(index)
     }
-    return currentMessages()
+    return entries
   }
 
   const chunks = (entries: SessionMessageInfo[]): SessionMessageInfo[][] => {
@@ -148,9 +151,17 @@ function client(options: FakeOptions = {}): {
       active: async () => (options.active ? { [source.id]: { type: "running" } } : {}),
       compact: async () => {
         compactCalls += 1
-        summary = compaction(options.keepID)
-        ended = { type: "session.compaction.ended", data: { sessionID: source.id } } as OpenCodeEvent
-        return { id: "inbox_compact", sessionID: source.id } as SessionInboxCompaction
+        const id = summary ? "msg_refresh" : "msg_compact"
+        const data = { sessionID: source.id, reason: "manual" }
+        if (options.refreshFailure) {
+          entries.push({ ...failedAttempt, id, error: options.refreshFailure })
+          ended = { type: "session.compaction.failed", data: { ...data, inputID: id, error: options.refreshFailure } } as OpenCodeEvent
+        } else {
+          summary = { ...compaction(options.keepID), id }
+          entries.push(summary)
+          ended = { type: "session.compaction.ended", data } as OpenCodeEvent
+        }
+        return { id, sessionID: source.id } as SessionInboxCompaction
       },
       remove: async ({ sessionID }) => {
         if (options.removeChildren === false) return
@@ -222,6 +233,72 @@ describe("archive workflow", () => {
     const { api, compactCalls } = client()
     await prepareArchive(api, source.id)
     expect(compactCalls()).toBe(1)
+  })
+
+  it("keeps a trailing failed attempt without invalidating the completed summary", async () => {
+    const { api, compactCalls } = client({ precompacted: true, following: [failedAttempt] })
+    const plan = await prepareArchive(api, source.id)
+    expect(compactCalls()).toBe(0)
+    expect(plan.keepMessageIDs).toEqual(["msg_compact", failedAttempt.id])
+    expect(plan.fallbackNote).toBeUndefined()
+  })
+
+  it("refreshes once when there is newer conversation even if a historical attempt failed", async () => {
+    const { api, compactCalls } = client({ precompacted: true, following: [newerUser, failedAttempt] })
+    const plan = await prepareArchive(api, source.id)
+    expect(compactCalls()).toBe(1)
+    expect(plan.summaryID).toBe("msg_refresh")
+    expect(plan.fallbackNote).toBeUndefined()
+  })
+
+  it("prunes only the previous prefix on a confirmed refresh failure and leaves children alone", async () => {
+    const child = childSession("ses_child", "explore", "probe (@explore subagent)")
+    const { api, compactCalls, prune } = client({
+      precompacted: true, keepID: keepUser.id, children: [child], following: [newerUser, failedAttempt],
+      refreshFailure: failedAttempt.error, pageSize: 2,
+    })
+    const plan = await prepareArchive(api, source.id)
+    expect(compactCalls()).toBe(1)
+    expect(plan.fallbackNote).toContain(failedAttempt.error.message)
+    expect(plan.deleteMessageIDs).toEqual([user.id])
+    expect(plan.keepMessageIDs).toEqual([keepUser.id, tailAssistant.id, taskAssistant.id, "msg_compact", newerUser.id, failedAttempt.id, "msg_refresh"])
+    expect([...plan.agentChildIDs, ...plan.orphanChildIDs]).toEqual([])
+    prune()
+    await verifyArchive(api, plan)
+    expect(await api.session.get({ sessionID: child.id })).toEqual(child)
+  })
+
+  it("requires a successful retry if only failed attempts exist", async () => {
+    const retry = client({ following: [failedAttempt] })
+    expect((await prepareArchive(retry.api, source.id)).summaryID).toBe("msg_compact")
+    expect(retry.compactCalls()).toBe(1)
+    const failure = client({ following: [failedAttempt], refreshFailure: failedAttempt.error })
+    await expect(prepareArchive(failure.api, source.id)).rejects.toThrow(failedAttempt.error.message)
+    expect(failure.compactCalls()).toBe(1)
+  })
+
+  it("reports why the refresh failed when the previous keepID is unusable", async () => {
+    const { api } = client({ precompacted: true, keepID: "msg_missing", following: [newerUser], refreshFailure: failedAttempt.error })
+    await expect(prepareArchive(api, source.id)).rejects.toThrow(/Compaction produced no summary.*keepID.*nothing was deleted/)
+  })
+
+  it("reports the failed refresh even when the previous prefix is already gone", async () => {
+    const { api, compactCalls } = client({ precompacted: true, keepID: user.id, following: [newerUser], refreshFailure: failedAttempt.error })
+    await expect(prepareArchive(api, source.id)).rejects.toThrow(/Compaction produced no summary.*Nothing precedes.*nothing was deleted/)
+    expect(compactCalls()).toBe(1)
+  })
+
+  it("does not fall back on transport errors, interruptions or another request's failure", async () => {
+    const options = { precompacted: true, following: [newerUser], refreshFailure: failedAttempt.error }
+    const offline = client(options).api
+    offline.session.compact = async () => { throw new Error("offline") }
+    await expect(prepareArchive(offline, source.id)).rejects.toThrow("offline")
+    const interrupted = client({ ...options, refreshFailure: { type: "compaction.interrupted", message: "Interrupted" } })
+    await expect(prepareArchive(interrupted.api, source.id)).rejects.toThrow("Interrupted")
+    const mismatch = client(options).api
+    const compact = mismatch.session.compact
+    mismatch.session.compact = async (...args) => ({ ...await compact(...args), id: "msg_different" })
+    await expect(prepareArchive(mismatch, source.id)).rejects.toThrow("verify the failed refresh")
   })
 
   it("reads messages across pages", async () => {

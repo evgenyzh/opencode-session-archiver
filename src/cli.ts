@@ -9,14 +9,11 @@ import {
   type OpenCodeClient,
   type SessionInfo,
 } from "@opencode/client"
-import { prepareArchive, removeArchiveChildren, verifyArchive } from "./archive.js"
+import { applyArchive, planArchivePurge, prepareArchive } from "./archive.js"
 import {
-  checkpoint,
   hasMessage,
   inspectHistory,
   openLocalDatabase,
-  prepareHistoryPurge,
-  purgeHistory,
   resolveDatabasePath,
   vacuumDatabase,
   type HistoryInspection,
@@ -168,7 +165,8 @@ Common options:
 How it works:
   The archiver asks OpenCode to compact the session natively. It then deletes only
   the history that the compaction replaced. The native summary and the recent tail
-  that OpenCode still sends to the model are kept.
+  that OpenCode still sends to the model are kept. If a refresh fails, only the
+  prefix covered by a verified previous summary can be pruned. All children stay.
 
 Examples:
   ${NAME} list --older-than 30d
@@ -310,6 +308,7 @@ function candidateFromSession(session: SessionInfo, inspection: HistoryInspectio
     session,
     inspection,
     active,
+    error: inspection.current ? inspection.boundaryProblem : undefined,
   }
 }
 
@@ -398,6 +397,12 @@ function candidateRemovable(candidate: Candidate): number {
   return inspection.needsCompaction ? inspection.totalBytes : inspection.deletableBytes
 }
 
+function fallbackMessages(candidate: Candidate): number {
+  const inspection = candidate.inspection
+  if (!inspection?.needsCompaction || !inspection.compactionID || inspection.boundaryProblem) return 0
+  return inspection.deletableMessages
+}
+
 function candidateTail(candidate: Candidate): string {
   const inspection = candidate.inspection
   if (inspection === undefined || inspection.compactionID === undefined) return "-"
@@ -412,6 +417,7 @@ function candidateTail(candidate: Candidate): string {
 
 function candidateJSON(candidate: Candidate): Record<string, unknown> {
   const inspection = candidate.inspection
+  const prefix = fallbackMessages(candidate)
   return {
     id: candidate.id,
     title: candidate.title,
@@ -432,6 +438,11 @@ function candidateJSON(candidate: Candidate): Record<string, unknown> {
     embeddedRecentBytes: inspection?.embeddedRecentBytes ?? 0,
     strategy: inspection?.strategy,
     compactionID: inspection?.compactionID,
+    onCompactionFailure: inspection?.needsCompaction ? {
+      action: prefix > 0 ? "prune-previous-prefix" : "leave-unchanged",
+      deletableMessages: prefix,
+      keepChildren: true,
+    } : undefined,
   }
 }
 
@@ -499,7 +510,7 @@ async function listCommand(flags: Flags): Promise<void> {
   }
 }
 
-type ResultStatus = "archived" | "skipped" | "failed"
+type ResultStatus = "archived" | "partial" | "skipped" | "failed"
 
 type ArchiveResult = {
   id: string
@@ -534,10 +545,7 @@ async function archiveOne(
 ): Promise<ArchiveResult> {
   try {
     const prepared = await prepareArchive(client, candidate.id)
-    const purge = prepareHistoryPurge(database, candidate.id, prepared.summaryID)
-    if (purge === undefined) {
-      throw new Error("The compaction is not present in the local database; nothing was deleted.")
-    }
+    const purge = planArchivePurge(database, prepared)
     const nothingToPrune =
       purge.messages === 0 &&
       purge.parts === 0 &&
@@ -557,19 +565,17 @@ async function archiveOne(
       }
     }
 
-    purgeHistory(database, purge)
-    if (flags.keepChildren !== true) await removeArchiveChildren(client, prepared)
-    await verifyArchive(client, prepared, purge.keepStartID, { skipChildren: flags.keepChildren === true })
-    checkpoint(database)
+    await applyArchive(client, database, prepared, purge, flags.keepChildren)
 
     return {
       id: candidate.id,
       title: candidate.title,
-      status: "archived",
+      status: purge.prefixOnly ? "partial" : "archived",
       messages: purge.messages,
       bytes: purge.bytes,
       tailMessages: purge.tailMessages,
       tailBytes: purge.tailBytes,
+      note: prepared.fallbackNote,
     }
   } catch (error) {
     return {
@@ -591,6 +597,7 @@ async function preflight(
   candidate: Candidate,
 ): Promise<string | undefined> {
   if (candidate.active) return "session is still active"
+  if (candidate.error) return candidate.error
   if (candidate.inspection === undefined) return "local history could not be inspected"
   if (candidate.inspection.clean && !candidate.inspection.needsCompaction) return "already clean"
   try {
@@ -657,7 +664,12 @@ function printArchivePlan(plans: Candidate[], skipped: ArchiveResult[], flags: F
   console.log(`  native compaction: ${needsCompaction}${needsCompaction > 0 ? " (new or refresh; uses the session model and tokens)" : ""}`)
   console.log(`  summarized history to delete: ~${humanBytes(deletable)}`)
   console.log(`  recent context to keep: ~${humanBytes(tail)}`)
-  console.log(`  children: ${flags.keepChildren === true ? "kept" : "removed"}`)
+  if (needsCompaction > 0) {
+    const fallback = plans.filter((candidate) => fallbackMessages(candidate) > 0)
+    const messages = fallback.reduce((sum, candidate) => sum + fallbackMessages(candidate), 0)
+    console.log(`  if refresh fails: ${fallback.length} session(s) can prune only their previous prefix (${messages} message(s) total); otherwise nothing is deleted`)
+  }
+  console.log(`  children: ${flags.keepChildren === true ? "kept" : "removed on full archive; kept on partial archive"}`)
   for (const item of skipped) {
     console.log(`  skipped ${item.id}: ${item.note ?? item.error ?? item.status}`)
   }
@@ -759,10 +771,11 @@ async function archiveCommand(ids: string[], flags: Flags): Promise<void> {
     }
 
     const archived = results.filter((result) => result.status === "archived")
+    const partial = results.filter((result) => result.status === "partial")
     const skipped = results.filter((result) => result.status === "skipped")
     const failed = results.filter((result) => result.status === "failed")
-    const deletedBytes = archived.reduce((sum, result) => sum + result.bytes, 0)
-    const deletedMessages = archived.reduce((sum, result) => sum + result.messages, 0)
+    const deletedBytes = results.reduce((sum, result) => sum + result.bytes, 0)
+    const deletedMessages = results.reduce((sum, result) => sum + result.messages, 0)
 
     if (flags.json === true) {
       console.log(
@@ -772,6 +785,7 @@ async function archiveCommand(ids: string[], flags: Flags): Promise<void> {
             results,
             totals: {
               archived: archived.length,
+              partial: partial.length,
               skipped: skipped.length,
               failed: failed.length,
               deletedBytes,
@@ -786,12 +800,13 @@ async function archiveCommand(ids: string[], flags: Flags): Promise<void> {
       )
     } else {
       console.log(
-        `Done: ${archived.length} archived, ${skipped.length} skipped, ${failed.length} failed; ` +
+        `Done: ${archived.length} archived, ${partial.length} partial, ${skipped.length} skipped, ${failed.length} failed; ` +
           `${deletedMessages} message(s), ${humanBytes(deletedBytes)} deleted.`,
       )
       if (sizeBefore !== undefined && sizeAfter !== undefined) {
         console.log(`Database: ${humanBytes(sizeBefore)} -> ${humanBytes(sizeAfter)}`)
       }
+      for (const result of partial) console.log(`partial ${result.id}: pruned ${result.messages} message(s). ${result.note}`)
       for (const result of failed) console.error(`failed ${result.id}: ${result.error ?? "unknown error"}`)
     }
     process.exitCode = failed.length > 0 ? 1 : 0

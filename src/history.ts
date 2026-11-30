@@ -2,6 +2,7 @@ import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import type { SQLInputValue } from "node:sqlite"
+import { changesSummary, summaryProblem } from "./compaction.js"
 
 export type SqlValue = string | number | null
 
@@ -21,6 +22,8 @@ export type PurgeStrategy = "keep-tail" | "embedded-recent" | "summary-only"
 export type HistoryPurge = {
   sessionID: string
   compactionID: string
+  /** On a failed refresh only V2 rows with a proven message boundary may be pruned. */
+  prefixOnly: boolean
   /** Messages with seq below this value are summarized history and can be deleted. */
   boundarySeq: number
   /** The first message that must survive: the keepID tail start or the compaction itself. */
@@ -50,6 +53,7 @@ export type HistoryInspection = {
   totalMessages: number
   totalBytes: number
   compactionID?: string
+  boundaryProblem?: string
   strategy?: PurgeStrategy
   /** True when no user-visible content follows the latest completed summary. */
   current: boolean
@@ -140,18 +144,21 @@ function hasTable(database: SqliteDatabase, name: string): boolean {
 
 type ParsedCompaction = {
   status?: string
-  keepID?: string
+  keepID?: unknown
   recentChars: number
+  problem?: string
 }
 
 function parseCompaction(data: string): ParsedCompaction {
   try {
     const parsed = JSON.parse(data) as {
       status?: unknown
+      summary?: unknown
+      native?: { messages?: unknown }
+      providerContext?: unknown
       recent?: unknown
       metadata?: { keepID?: unknown; recent?: unknown }
     }
-    const keepID = typeof parsed.metadata?.keepID === "string" ? parsed.metadata.keepID : undefined
     const recent =
       typeof parsed.recent === "string"
         ? parsed.recent
@@ -160,8 +167,9 @@ function parseCompaction(data: string): ParsedCompaction {
           : undefined
     return {
       status: typeof parsed.status === "string" ? parsed.status : undefined,
-      keepID,
+      keepID: parsed.metadata?.keepID,
       recentChars: recent?.length ?? 0,
+      problem: summaryProblem(parsed),
     }
   } catch {
     return { recentChars: 0 }
@@ -192,6 +200,7 @@ type Boundary = {
   keepStartID: string
   strategy: PurgeStrategy
   embeddedRecentBytes: number
+  problem?: string
 }
 
 function resolveBoundary(
@@ -202,8 +211,9 @@ function resolveBoundary(
   let boundarySeq = compaction.seq
   let keepStartID = compaction.id
   let strategy: PurgeStrategy = "summary-only"
+  let problem = compaction.parsed.problem
 
-  if (compaction.parsed.keepID !== undefined) {
+  if (typeof compaction.parsed.keepID === "string") {
     const keep = row<{ seq: SqlValue }>(
       database,
       "SELECT seq FROM session_message WHERE session_id = ? AND id = ?",
@@ -213,7 +223,11 @@ function resolveBoundary(
       boundarySeq = keep
       keepStartID = compaction.parsed.keepID
       strategy = "keep-tail"
+    } else {
+      problem = "Cannot verify the compaction keepID"
     }
+  } else if (compaction.parsed.keepID !== undefined) {
+    problem = "Invalid compaction keepID"
   }
 
   if (strategy !== "keep-tail" && compaction.parsed.recentChars > 0) {
@@ -226,6 +240,7 @@ function resolveBoundary(
     keepStartID,
     strategy,
     embeddedRecentBytes: compaction.parsed.recentChars,
+    problem,
   }
 }
 
@@ -289,6 +304,7 @@ function countLegacy(
   table: "message" | "part",
   sessionID: string,
 ): { count: number; bytes: number } {
+  if (!hasTable(database, table)) return { count: 0, bytes: 0 }
   const result = row<{ count: SqlValue; bytes: SqlValue }>(
     database,
     `SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(data)), 0) AS bytes FROM ${table} WHERE session_id = ?`,
@@ -307,6 +323,7 @@ function countEvents(
   keepStartID: string,
   strategy: PurgeStrategy,
 ): { boundary: number | null; events: number; bytes: number } {
+  if (!hasTable(database, "event")) return { boundary: null, events: 0, bytes: 0 }
   const marker = strategy === "keep-tail" ? keepStartID : compactionID
   const boundary = row<{ boundary: SqlValue }>(
     database,
@@ -330,10 +347,11 @@ export function prepareHistoryPurge(
   database: SqliteDatabase,
   sessionID: string,
   compactionID: string,
+  prefixOnly = false,
 ): HistoryPurge | undefined {
   const stored = row<{ seq: SqlValue; data: SqlValue }>(
     database,
-    "SELECT seq, data FROM session_message WHERE session_id = ? AND id = ?",
+    "SELECT seq, data FROM session_message WHERE session_id = ? AND id = ? AND type = 'compaction'",
     [sessionID, compactionID],
   )
   if (typeof stored?.seq !== "number") return undefined
@@ -344,20 +362,25 @@ export function prepareHistoryPurge(
     data: String(stored.data),
     parsed: parseCompaction(String(stored.data)),
   }
+  if (compaction.parsed.status !== "completed") return undefined
   const boundary = resolveBoundary(database, sessionID, compaction)
+  if (boundary.problem) throw new Error(`${boundary.problem}; nothing was deleted`)
   const deleted = countMessages(database, sessionID, boundary.boundarySeq, compactionID)
   const tail =
     boundary.strategy === "keep-tail"
       ? countTail(database, sessionID, boundary.boundarySeq, boundary.compactionSeq)
       : { messages: 0, bytes: 0 }
   const parts = countParts(database, sessionID, boundary.boundarySeq, compactionID)
-  const legacyMessages = countLegacy(database, "message", sessionID)
-  const legacyParts = countLegacy(database, "part", sessionID)
-  const events = countEvents(database, sessionID, compactionID, boundary.keepStartID, boundary.strategy)
+  const legacyMessages = prefixOnly ? { count: 0, bytes: 0 } : countLegacy(database, "message", sessionID)
+  const legacyParts = prefixOnly ? { count: 0, bytes: 0 } : countLegacy(database, "part", sessionID)
+  const events = prefixOnly
+    ? { boundary: null, events: 0, bytes: 0 }
+    : countEvents(database, sessionID, compactionID, boundary.keepStartID, boundary.strategy)
 
   return {
     sessionID,
     compactionID,
+    prefixOnly,
     boundarySeq: boundary.boundarySeq,
     keepStartID: boundary.keepStartID,
     strategy: boundary.strategy,
@@ -391,7 +414,13 @@ export function hasMessage(database: SqliteDatabase, sessionID: string, messageI
   )
 }
 
-const CONTENT_TYPES = ["user", "assistant", "synthetic", "shell", "skill", "compaction"]
+function isCurrentSummary(database: SqliteDatabase, sessionID: string, summarySeq: number): boolean {
+  const after = database.query(
+    `SELECT DISTINCT type, CASE WHEN type = 'compaction' AND json_valid(data) THEN json_extract(data, '$.status') END AS status
+       FROM session_message WHERE session_id = ? AND seq > ?`,
+  ).all(sessionID, summarySeq)
+  return !after.some((entry) => changesSummary(String(entry.type), entry.status))
+}
 
 export function inspectHistory(database: SqliteDatabase, sessionID: string): HistoryInspection {
   const total = row<{ messages: SqlValue; bytes: SqlValue }>(
@@ -419,25 +448,22 @@ export function inspectHistory(database: SqliteDatabase, sessionID: string): His
   }
 
   const boundary = resolveBoundary(database, sessionID, compaction)
-  const deleted = countMessages(database, sessionID, boundary.boundarySeq, compaction.id)
+  const deleted = boundary.problem
+    ? { messages: 0, bytes: 0 }
+    : countMessages(database, sessionID, boundary.boundarySeq, compaction.id)
   const tail =
     boundary.strategy === "keep-tail"
       ? countTail(database, sessionID, boundary.boundarySeq, boundary.compactionSeq)
       : { messages: 0, bytes: 0 }
-  const placeholders = CONTENT_TYPES.map(() => "?").join(", ")
-  const contentAfter = row<{ count: SqlValue }>(
-    database,
-    `SELECT COUNT(*) AS count FROM session_message WHERE session_id = ? AND seq > ? AND type IN (${placeholders})`,
-    [sessionID, compaction.seq, ...CONTENT_TYPES],
-  )?.count
-  const current = typeof contentAfter === "number" ? contentAfter === 0 : false
+  const current = isCurrentSummary(database, sessionID, compaction.seq)
 
   return {
     sessionID,
     totalMessages,
     totalBytes,
     compactionID: compaction.id,
-    strategy: boundary.strategy,
+    boundaryProblem: boundary.problem,
+    strategy: boundary.problem ? undefined : boundary.strategy,
     current,
     needsCompaction: !current,
     deletableMessages: deleted.messages,
@@ -445,14 +471,32 @@ export function inspectHistory(database: SqliteDatabase, sessionID: string): His
     tailMessages: tail.messages,
     tailBytes: tail.bytes,
     embeddedRecentBytes: boundary.strategy === "embedded-recent" ? boundary.embeddedRecentBytes : 0,
-    clean: current && deleted.messages === 0,
+    clean: current && !boundary.problem && deleted.messages === 0,
   }
 }
 
-export function purgeHistory(database: SqliteDatabase, purge: HistoryPurge): void {
+export function purgeHistory(database: SqliteDatabase, purge: HistoryPurge, options: { requireCurrent?: boolean } = {}): void {
   const partsTable = hasTable(database, "session_part")
-  database.exec("BEGIN")
+  database.exec("BEGIN IMMEDIATE")
   try {
+    // The TUI confirmation (or another writer) may have changed the checkpoint since planning.
+    const latest = latestCompletedCompaction(database, purge.sessionID)
+    const boundary = latest && resolveBoundary(database, purge.sessionID, latest)
+    if (
+      latest?.id !== purge.compactionID ||
+      boundary?.problem ||
+      boundary?.keepStartID !== purge.keepStartID ||
+      boundary.boundarySeq !== purge.boundarySeq
+    ) {
+      throw new Error("The compaction boundary changed before pruning; nothing was deleted")
+    }
+    if (options.requireCurrent && !isCurrentSummary(database, purge.sessionID, latest.seq)) {
+      throw new Error("New conversation followed the summary before pruning; nothing was deleted")
+    }
+    const prefix = row(database, "SELECT COUNT(*) AS count FROM session_message WHERE session_id = ? AND seq < ?", [
+      purge.sessionID, purge.boundarySeq,
+    ])
+    if (prefix?.count !== purge.messages) throw new Error("The planned message prefix changed before pruning; nothing was deleted")
     if (partsTable) {
       database.run(
         `DELETE FROM session_part
@@ -472,8 +516,8 @@ export function purgeHistory(database: SqliteDatabase, purge: HistoryPurge): voi
       purge.boundarySeq,
       purge.compactionID,
     )
-    database.run("DELETE FROM part WHERE session_id = ?", purge.sessionID)
-    database.run("DELETE FROM message WHERE session_id = ?", purge.sessionID)
+    if (purge.legacyParts > 0) database.run("DELETE FROM part WHERE session_id = ?", purge.sessionID)
+    if (purge.legacyMessages > 0) database.run("DELETE FROM message WHERE session_id = ?", purge.sessionID)
     if (purge.eventBoundarySeq !== null && purge.events > 0) {
       database.run("DELETE FROM event WHERE aggregate_id = ? AND seq < ?", purge.sessionID, purge.eventBoundarySeq)
     }

@@ -1,12 +1,9 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
-import { prepareArchive, removeArchiveChildren, verifyArchive, type PreparedArchive } from "./archive.js"
+import { applyArchive, planArchivePurge, prepareArchive, type PreparedArchive } from "./archive.js"
 import {
-  checkpoint,
   hasMessage,
   openLocalDatabase,
-  prepareHistoryPurge,
-  purgeHistory,
   resolveDatabasePath,
   type HistoryPurge,
   type SqliteDatabase,
@@ -35,6 +32,7 @@ async function openArchiveDatabase(): Promise<{ database: SqliteDatabase } | { e
 
 async function confirm(context: Context, prepared: PreparedArchive, purge: HistoryPurge): Promise<boolean> {
   const message = [
+    prepared.fallbackNote,
     `Keep the native compaction summary of "${prepared.source.title ?? prepared.sourceID}" (${prepared.summaryChars} chars).`,
     purge.messages > 0 ? `Delete ${purge.messages} summarized message(s) (${humanBytes(purge.messageBytes)}).` : "",
     purge.tailMessages > 0
@@ -109,27 +107,7 @@ export default Plugin.define({
 
                 const prepared = await prepareArchive(context.client, sourceID)
 
-                let purge: HistoryPurge | undefined
-                try {
-                  purge = prepareHistoryPurge(database, sourceID, prepared.summaryID)
-                } catch (error) {
-                  context.ui.toast.show({
-                    variant: "error",
-                    title: "Session archiver",
-                    message: `Could not inspect local history: ${describe(error)}`,
-                    duration: 8000,
-                  })
-                  return
-                }
-                if (!purge) {
-                  context.ui.toast.show({
-                    variant: "error",
-                    title: "Session archiver",
-                    message: "The local database has no messages for this session.",
-                    duration: 8000,
-                  })
-                  return
-                }
+                const purge = planArchivePurge(database, prepared)
                 const nothingToPrune =
                   purge.messages === 0 &&
                   purge.parts === 0 &&
@@ -150,15 +128,12 @@ export default Plugin.define({
                   context.ui.toast.show({
                     variant: "info",
                     title: "Session archiver",
-                    message: "Nothing was deleted; the compaction created by this run remains.",
+                    message: "Nothing was deleted.",
                     duration: 5000,
                   })
                   return
                 }
-                purgeHistory(database, purge)
-                await removeArchiveChildren(context.client, prepared)
-                await verifyArchive(context.client, prepared, purge.keepStartID)
-                checkpoint(database)
+                await applyArchive(context.client, database, prepared, purge)
                 context.data.session.message.invalidate(sourceID)
                 context.data.session.invalidate(sourceID)
                 const kept =
@@ -168,12 +143,11 @@ export default Plugin.define({
                       ? " and the embedded recent context"
                       : ""
                 context.ui.toast.show({
-                  variant: "success",
-                  title: "Session archived",
-                  message: purge.bytes > 0
-                    ? `Pruned ${humanBytes(purge.bytes)}; kept the compaction summary${kept}.`
-                    : `Kept the compaction summary${kept}; nothing left to prune.`,
-                  duration: 5000,
+                  variant: purge.prefixOnly ? "warning" : "success",
+                  title: purge.prefixOnly ? "Session partially archived" : "Session archived",
+                  message: `Pruned ${humanBytes(purge.bytes)}; kept the compaction summary${kept}.` +
+                    (prepared.fallbackNote ? ` ${prepared.fallbackNote}` : ""),
+                  duration: purge.prefixOnly ? 10000 : 5000,
                 })
               } catch (error) {
                 context.ui.toast.show({ variant: "error", title: "Archive failed", message: describe(error), duration: 10000 })
